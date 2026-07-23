@@ -1,5 +1,6 @@
 from __future__ import annotations
 from pathlib import Path
+from mib_pipeline.pipeline import run_pipeline
 
 import sys
 
@@ -15,16 +16,16 @@ def main() -> None:
     output_path = Path(sys.argv[2])
 
     if not input_dir.exists():
-        raise FileNotFoundError(f"Input directory does not exist: {input_dir}")
+        raise SystemExit(
+            f"Input directory does not exist: {input_dir}"
+        )
 
-    pdf_files = sorted(input_dir.glob("*.pdf"))
+    if not input_dir.is_dir():
+        raise SystemExit(
+            f"Input path is not a directory: {input_dir}"
+        )
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    print(f"Found {len(pdf_files)} PDF files.")
-    print(f"Output will be written to {output_path}")
-
-    output_path.write_text("", encoding="utf-8")
+    run_pipeline(input_dir, output_path)
 
 
 if __name__ == "__main__":
