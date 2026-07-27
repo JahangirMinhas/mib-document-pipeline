@@ -2,26 +2,44 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import cv2
+import numpy as np
 import pymupdf
 
 
-def render_page(pdf_path: Path, page_number: int, dpi: int = 150) -> bytes:
-    
-    if dpi <= 0:
-        raise ValueError("dpi must be greater than 0")
-
+def render_page(
+    pdf_path: Path,
+    page_number: int,
+    dpi: int = 300,
+) -> np.ndarray:
     with pymupdf.open(pdf_path) as doc:
-        if page_number < 1 or page_number > len(doc):
-            raise ValueError(
-                f"Page {page_number} does not exist in {pdf_path.name}. "
-                f"PDF contains {len(doc)} page(s)."
-            )
-
         page = doc[page_number - 1]
 
-        pixmap = page.get_pixmap(
+        pix = page.get_pixmap(
             dpi=dpi,
             alpha=False,
+            colorspace=pymupdf.csRGB,
         )
 
-        return pixmap.tobytes("png")
+        image = np.frombuffer(
+            pix.samples,
+            dtype=np.uint8,
+        ).reshape(
+            pix.height,
+            pix.width,
+            pix.n,
+        )
+
+        if pix.n == 3:
+            image = cv2.cvtColor(
+                image,
+                cv2.COLOR_RGB2BGR,
+            )
+
+        elif pix.n == 4:
+            image = cv2.cvtColor(
+                image,
+                cv2.COLOR_RGBA2BGR,
+            )
+
+        return np.ascontiguousarray(image)
