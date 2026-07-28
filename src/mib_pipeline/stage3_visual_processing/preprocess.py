@@ -3,22 +3,27 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from mib_pipeline.models import (
+    BorderFragment,
+    RegionQuality,
+)
+
 
 def to_grayscale(
     image: np.ndarray,
 ) -> np.ndarray:
-    if not isinstance(image, np.ndarray):
+
+    if not isinstance(
+        image,
+        np.ndarray,
+    ):
         raise TypeError(
-            f"Expected numpy.ndarray, got {type(image).__name__}"
+            f"Expected ndarray, got "
+            f"{type(image).__name__}"
         )
 
     if image.ndim == 2:
         return image
-
-    if image.ndim != 3:
-        raise ValueError(
-            f"Unexpected image shape: {image.shape}"
-        )
 
     return cv2.cvtColor(
         image,
@@ -26,105 +31,162 @@ def to_grayscale(
     )
 
 
-def enhance_contrast(
+def mild_contrast(
     gray: np.ndarray,
 ) -> np.ndarray:
+
     clahe = cv2.createCLAHE(
-        clipLimit=2.0,
+        clipLimit=1.5,
         tileGridSize=(8, 8),
     )
 
     return clahe.apply(gray)
 
 
-def detect_skew_angle(gray: np.ndarray) -> float:
-    """
-    Estimate small page skew from near-horizontal lines.
+def strong_contrast(
+    gray: np.ndarray,
+) -> np.ndarray:
 
-    Returns the angle that the document appears skewed by.
-    """
+    clahe = cv2.createCLAHE(
+        clipLimit=3.0,
+        tileGridSize=(8, 8),
+    )
+
+    return clahe.apply(gray)
+
+
+def upscale(
+    image: np.ndarray,
+    factor: float = 1.5,
+) -> np.ndarray:
+
+    return cv2.resize(
+        image,
+        None,
+        fx=factor,
+        fy=factor,
+        interpolation=cv2.INTER_CUBIC,
+    )
+
+
+def remove_speckles(
+    gray: np.ndarray,
+) -> np.ndarray:
+
+    binary = cv2.threshold(
+        gray,
+        0,
+        255,
+        cv2.THRESH_BINARY_INV
+        + cv2.THRESH_OTSU,
+    )[1]
+
+    count, labels, stats, _ = (
+        cv2.connectedComponentsWithStats(
+            binary,
+            connectivity=8,
+        )
+    )
+
+    cleaned = binary.copy()
+
+    for index in range(1, count):
+        area = stats[
+            index,
+            cv2.CC_STAT_AREA,
+        ]
+
+        # Extremely conservative.
+        if area <= 3:
+            cleaned[
+                labels == index
+            ] = 0
+
+    return cv2.bitwise_not(
+        cleaned
+    )
+
+
+def remove_gridlines(
+    gray: np.ndarray,
+) -> np.ndarray:
+
+    binary = cv2.threshold(
+        gray,
+        0,
+        255,
+        cv2.THRESH_BINARY_INV
+        + cv2.THRESH_OTSU,
+    )[1]
 
     height, width = gray.shape
 
-    # Downscale only for skew detection to save time.
-    scale = min(
-        1.0,
-        1400.0 / max(height, width),
-    )
-
-    if scale < 1.0:
-        small = cv2.resize(
-            gray,
-            None,
-            fx=scale,
-            fy=scale,
-            interpolation=cv2.INTER_AREA,
+    horizontal_kernel = (
+        cv2.getStructuringElement(
+            cv2.MORPH_RECT,
+            (
+                max(40, width // 8),
+                1,
+            ),
         )
-    else:
-        small = gray
-
-    edges = cv2.Canny(
-        small,
-        50,
-        150,
-        apertureSize=3,
     )
 
-    lines = cv2.HoughLinesP(
-        edges,
-        rho=1,
-        theta=np.pi / 180,
-        threshold=80,
-        minLineLength=max(
-            80,
-            small.shape[1] // 5,
-        ),
-        maxLineGap=20,
-    )
-
-    if lines is None:
-        return 0.0
-
-    # Works whether OpenCV gives:
-    # (N, 1, 4) or (N, 4)
-    lines = np.asarray(lines).reshape(-1, 4)
-
-    angles: list[float] = []
-
-    for x1, y1, x2, y2 in lines:
-        angle = float(
-            np.degrees(
-                np.arctan2(
-                    y2 - y1,
-                    x2 - x1,
-                )
-            )
+    vertical_kernel = (
+        cv2.getStructuringElement(
+            cv2.MORPH_RECT,
+            (
+                1,
+                max(40, height // 8),
+            ),
         )
+    )
 
-        # Only small horizontal skew.
-        if -7.0 <= angle <= 7.0:
-            angles.append(angle)
+    horizontal = cv2.morphologyEx(
+        binary,
+        cv2.MORPH_OPEN,
+        horizontal_kernel,
+    )
 
-    # Don't rotate based on one accidental line.
-    if len(angles) < 3:
-        return 0.0
+    vertical = cv2.morphologyEx(
+        binary,
+        cv2.MORPH_OPEN,
+        vertical_kernel,
+    )
 
-    return float(np.median(angles))
+    lines = cv2.bitwise_or(
+        horizontal,
+        vertical,
+    )
+
+    cleaned = cv2.subtract(
+        binary,
+        lines,
+    )
+
+    return cv2.bitwise_not(
+        cleaned
+    )
 
 
 def deskew(
     image: np.ndarray,
     angle: float,
 ) -> np.ndarray:
+
     if abs(angle) < 0.3:
         return image
 
     height, width = image.shape[:2]
 
-    matrix = cv2.getRotationMatrix2D(
-        (width / 2.0, height / 2.0),
-        -angle,
-        1.0,
+    matrix = (
+        cv2.getRotationMatrix2D(
+            (
+                width / 2,
+                height / 2,
+            ),
+            -angle,
+            1.0,
+        )
     )
 
     return cv2.warpAffine(
@@ -136,31 +198,62 @@ def deskew(
         borderValue=255,
     )
 
-def rotate_image(
-    image: np.ndarray,
-    degrees: int,
+
+def preprocess_region(
+    gray: np.ndarray,
+    quality: RegionQuality,
 ) -> np.ndarray:
-    if degrees == 0:
-        return image
 
-    if degrees == 90:
-        return cv2.rotate(
-            image,
-            cv2.ROTATE_90_CLOCKWISE,
+    result = gray.copy()
+
+    if quality.faint:
+        result = strong_contrast(
+            result
         )
 
-    if degrees == 180:
-        return cv2.rotate(
-            image,
-            cv2.ROTATE_180,
+    if quality.noisy:
+        result = remove_speckles(
+            result
         )
 
-    if degrees == 270:
-        return cv2.rotate(
-            image,
-            cv2.ROTATE_90_COUNTERCLOCKWISE,
+
+    if quality.small_text:
+        result = upscale(
+            result,
+            factor=1.5,
         )
 
-    raise ValueError(
-        f"Unsupported rotation: {degrees}"
-    )
+    return result
+
+def correct_horizontal_band_displacement(
+    gray: np.ndarray,
+    fragments: tuple[BorderFragment, ...],
+) -> np.ndarray:
+    if not fragments:
+        return gray.copy()
+
+    reference_x = float(np.median([fragment.x for fragment in fragments]))
+    corrected = gray.copy()
+
+    for fragment in fragments:
+        dx = int(round(reference_x - fragment.x))
+
+        y0 = fragment.y0
+        y1 = fragment.y1 + 1
+
+        band = gray[y0:y1, :]
+        shifted = np.full_like(band, 255)
+
+        if dx > 0:
+            shifted[:, dx:] = band[:, :-dx]
+
+        elif dx < 0:
+            shift = abs(dx)
+            shifted[:, :-shift] = band[:, shift:]
+
+        else:
+            shifted = band.copy()
+
+        corrected[y0:y1, :] = shifted
+
+    return corrected

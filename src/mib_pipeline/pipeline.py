@@ -78,24 +78,11 @@ def run_pipeline(
                 visual_result = process_visual_page(
                     pdf_path=packet.pdf_path,
                     page_number=page.page_number,
+                    debug_dir=Path("../debug_visuals"),
                 )
-
-                print(
-                    f"[stage3] page={visual_result.page_number} "
-                    f"rotation={visual_result.rotation_applied} "
-                    f"deskew={visual_result.deskew_angle}"
-                )
-
-                print("    OCR:")
 
                 for item in visual_result.text_items:
                     print(
                         f"      {item.text:<25} "
                         f"conf={item.confidence:.2f}"
                     )
-
-            else:
-                print(
-                    f"[stage3] page={page.page_number} "
-                    "SKIPPED (native route)"
-                )

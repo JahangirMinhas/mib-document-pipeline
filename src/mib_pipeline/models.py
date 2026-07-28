@@ -106,6 +106,53 @@ class VisualResult:
     text_items: tuple[OCRTextItem, ...]
     rotation_applied: int
     deskew_angle: float
+    ocr_score: float
+
+
+@dataclass(frozen=True)
+class ImageQuality:
+    brightness: float
+    contrast: float
+    blur: float
+    speckle: float
+    skew_angle: float
+
+
+@dataclass(frozen=True)
+class TextRegion:
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
+class RegionQuality:
+    faint: bool
+    blurry: bool
+    noisy: bool
+    small_text: bool
+
+
+@dataclass(frozen=True)
+class BorderFragment:
+    x: float
+    y0: int
+    y1: int
+    width: float
+    height: int
+    median_intensity: float
+
+
+@dataclass(frozen=True)
+class HorizontalBand:
+    y0: int
+    y1: int
+    left_x: float | None
+    right_x: float | None
+    width: float | None
+    dx: float
+    confidence: float
 
 
 # Stage 4 — Field Extraction

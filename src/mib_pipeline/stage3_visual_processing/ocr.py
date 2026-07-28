@@ -16,11 +16,7 @@ def run_ocr(
     y_offset: int = 0,
 ) -> tuple[OCRTextItem, ...]:
 
-    config = (
-        f"--oem 1 "
-        f"--psm {psm} "
-        "-c preserve_interword_spaces=1"
-    )
+    config=f"--oem 1 --psm {psm}"
 
     if thresholding_method is not None:
         config += (
