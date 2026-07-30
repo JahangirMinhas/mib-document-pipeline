@@ -1,0 +1,7 @@
+# This repo is built into a Linux Docker image and run there -- CRLF line
+# endings on a shell script break its shebang inside the container (e.g.
+# "env: 'bash\r': No such file or directory"). core.autocrlf=true on a
+# Windows checkout will otherwise silently reintroduce CRLF on every
+# checkout/commit regardless of what's fixed locally right now.
+* text=auto eol=lf
+*.sh text eol=lf
