@@ -1,8 +1,9 @@
 from __future__ import annotations
-from pathlib import Path
-from mib_pipeline.pipeline import run_pipeline
 
 import sys
+from pathlib import Path
+
+from mib_pipeline.pipeline import run_pipeline
 
 
 def main() -> None:
@@ -16,16 +17,16 @@ def main() -> None:
     output_path = Path(sys.argv[2])
 
     if not input_dir.exists():
-        raise SystemExit(
-            f"Input directory does not exist: {input_dir}"
-        )
-
+        raise SystemExit(f"Input directory does not exist: {input_dir}")
     if not input_dir.is_dir():
-        raise SystemExit(
-            f"Input path is not a directory: {input_dir}"
-        )
+        raise SystemExit(f"Input path is not a directory: {input_dir}")
 
-    run_pipeline(input_dir, output_path)
+    try:
+        run_pipeline(input_dir, output_path)
+    except Exception as exc:
+        # Last-resort guard -- a crash here means predictions.jsonl never
+        # gets written at all, which is worse than any single bad case.
+        raise SystemExit(f"Pipeline failed: {exc}") from exc
 
 
 if __name__ == "__main__":
