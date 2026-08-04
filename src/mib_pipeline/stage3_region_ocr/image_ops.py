@@ -1,13 +1,32 @@
+# Low-level image-processing primitives shared by both page-level prep
+# (region_ocr.py) and region-level quality assessment (recognition.py).
+# Corrections only -- no assessment/scoring lives here.
+
 from __future__ import annotations
 
 import cv2
 import numpy as np
-import pytesseract
-
-from mib_pipeline.models import ImageQuality
 
 # Skew
 SKEW_FIX_THRESHOLD_DEG = 0.3
+
+# estimate_page_skew_angle() -- Hough line detection, not minAreaRect over
+# every foreground pixel. A page's own ruled lines/border give a far more
+# reliable skew signal than a rect fit around every dark pixel, which a
+# single large non-text blob (a border, a photo box, a damage artifact) can
+# dominate and throw off entirely (confirmed on MIB-000073 page 5: an
+# unfiltered fit locked onto a border component spanning nearly the whole
+# page instead of the actual text). Validated independently against page 5
+# with this exact approach before integrating it here.
+PAGE_SKEW_CANNY_LOW = 40
+PAGE_SKEW_CANNY_HIGH = 130
+PAGE_SKEW_HOUGH_THRESHOLD = 55
+PAGE_SKEW_MAX_LINE_GAP_PX = 35
+PAGE_SKEW_MIN_LINE_LENGTH_PX = 100
+PAGE_SKEW_MAX_ANGLE_DEG = 18.0  # steeper than this isn't a page-skew line
+PAGE_SKEW_MIN_ANGLE_DEG = 1.5  # near-perfectly-horizontal lines need no correction
+PAGE_SKEW_ANGLE_BIN_DEG = 0.75
+PAGE_SKEW_CLUSTER_TOLERANCE_DEG = 1.5
 
 # Uneven illumination
 ILLUMINATION_FIX_THRESHOLD = 15.0
@@ -37,19 +56,13 @@ SPECKLE_MAX_BLOB_AREA_PX = 4
 SPECKLE_ISOLATION_RADIUS_PX = 12
 SPECKLE_ISOLATION_DENSITY_THRESHOLD = 6
 
-# Orientation (Tesseract OSD) -- pages that are mostly blank or have very
-# little real text give OSD too little signal to work with; below this
-# confidence a wrong "confident" correction is worse than leaving it alone.
-# Tuned against one packet's 4 OCR-routed pages (MIB-100377): a genuine
-# 90-degree rotation scored 0.73, an upright page with sparse text scored
-# 0.21, and a text-dense upright page scored 1.25. Revisit against
-# train_labels.csv once more rotated examples are available.
-ORIENTATION_MIN_CONFIDENCE = 0.5
-
 
 def estimate_skew_angle(gray: np.ndarray) -> float:
+    # Region-scale only (see estimate_page_skew_angle for whole-page use).
     # Standard minAreaRect approach: threshold foreground, fit a rotated
-    # rect around it, read off the angle.
+    # rect around it, read off the angle -- a small region crop is already
+    # tightly bounded, so it isn't at risk of a large non-text blob
+    # dominating the fit the way a whole page is.
     thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
     coords = np.column_stack(np.where(thresh > 0))
     if coords.shape[0] < 50:
@@ -61,6 +74,53 @@ def estimate_skew_angle(gray: np.ndarray) -> float:
     else:
         angle = -angle
     return float(angle)
+
+
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    order = np.argsort(values)
+    values, weights = values[order], weights[order]
+    cumulative = np.cumsum(weights)
+    midpoint = cumulative[-1] / 2
+    return float(values[np.searchsorted(cumulative, midpoint)])
+
+
+def estimate_page_skew_angle(gray: np.ndarray) -> float:
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    edges = cv2.Canny(blurred, PAGE_SKEW_CANNY_LOW, PAGE_SKEW_CANNY_HIGH)
+    lines = cv2.HoughLinesP(
+        edges, rho=1, theta=np.pi / 1800, threshold=PAGE_SKEW_HOUGH_THRESHOLD,
+        minLineLength=max(120, gray.shape[1] // 7), maxLineGap=PAGE_SKEW_MAX_LINE_GAP_PX,
+    )
+    if lines is None:
+        return 0.0
+
+    angles, weights = [], []
+    for x1, y1, x2, y2 in lines.reshape(-1, 4):
+        length = float(np.hypot(x2 - x1, y2 - y1))
+        if length < PAGE_SKEW_MIN_LINE_LENGTH_PX:
+            continue
+        angle = float(np.degrees(np.arctan2(y2 - y1, x2 - x1)))
+        if not (-PAGE_SKEW_MAX_ANGLE_DEG <= angle <= PAGE_SKEW_MAX_ANGLE_DEG):
+            continue
+        if abs(angle) < PAGE_SKEW_MIN_ANGLE_DEG:
+            continue
+        angles.append(angle)
+        weights.append(length)
+    if not angles:
+        return 0.0
+
+    # Cluster by angle (longer lines count more), then take the weighted
+    # median within whichever cluster has the most total line length --
+    # the page's own dominant ruled-line/border angle.
+    bins: dict[int, float] = {}
+    for angle, weight in zip(angles, weights):
+        b = round(angle / PAGE_SKEW_ANGLE_BIN_DEG)
+        bins[b] = bins.get(b, 0.0) + weight
+    target = max(bins, key=bins.get) * PAGE_SKEW_ANGLE_BIN_DEG
+
+    selected = [(a, w) for a, w in zip(angles, weights) if abs(a - target) <= PAGE_SKEW_CLUSTER_TOLERANCE_DEG]
+    selected_angles, selected_weights = zip(*selected)
+    return _weighted_median(np.array(selected_angles), np.array(selected_weights))
 
 
 def estimate_speckle(gray: np.ndarray) -> float:
@@ -137,48 +197,15 @@ def remove_isolated_speckle(
     return result
 
 
-def assess_image_quality(gray: np.ndarray) -> ImageQuality:
-    return ImageQuality(
-        brightness=float(gray.mean()),
-        illumination_variation=estimate_illumination_variation(gray),
-        sharpness=float(cv2.Laplacian(gray, cv2.CV_64F).var()),
-        speckle=estimate_speckle(gray),
-        skew_angle=estimate_skew_angle(gray),
-        orientation=estimate_orientation(gray),
-    )
-
-
-def estimate_orientation(gray: np.ndarray) -> int:
-    # Tesseract's OSD reads its own text-orientation model rather than
-    # guessing from raw pixel counts, so it isn't fooled by non-text scan
-    # artifacts (ruling lines, speckle) the way a morphology-based heuristic
-    # is -- and it can tell apart all four rotations, not just 0 vs 90.
-    # "rotate" is already the degrees to rotate clockwise to make the page
-    # upright, matching correct_orientation()'s convention.
-    try:
-        osd = pytesseract.image_to_osd(gray, output_type=pytesseract.Output.DICT)
-    except pytesseract.TesseractError:
-        # Too little text to determine orientation (e.g. a near-blank page)
-        # -- assume upright rather than fail the page.
-        return 0
-
-    if osd["orientation_conf"] < ORIENTATION_MIN_CONFIDENCE:
-        return 0
-
-    return int(osd["rotate"])
-
-
 def estimate_illumination_variation(gray: np.ndarray) -> float:
-    background = cv2.GaussianBlur(
-        gray,
-        (0, 0),
-        sigmaX=30,
-        sigmaY=30,
-    )
+    background = cv2.GaussianBlur(gray, (0, 0), sigmaX=30, sigmaY=30)
     return float(background.std())
 
 
 def rotate_image(gray: np.ndarray, angle: float) -> np.ndarray:
+    # Region-scale only (see rotate_page for whole-page use). Keeps the
+    # same canvas size -- a region crop is already tightly bounded around
+    # its own content, so there's nothing outside it worth preserving.
     h, w = gray.shape[:2]
     center = (w / 2, h / 2)
     matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
@@ -187,82 +214,38 @@ def rotate_image(gray: np.ndarray, angle: float) -> np.ndarray:
         flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
     )
 
-def correct_orientation(gray: np.ndarray, orientation: int) -> np.ndarray:
-    if orientation == 0:
-        return gray
 
-    if orientation == 90:
-        return cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE)
+def rotate_page(gray: np.ndarray, angle: float) -> np.ndarray:
+    # Pairs with estimate_page_skew_angle. Expands the canvas to fit the
+    # whole rotated page instead of cropping corners against the original
+    # frame, and pads with white rather than replicating edge pixels.
+    # LINEAR, not CUBIC -- confirmed on a real page (MIB-000073 page 5,
+    # angle validated correct via Hough line visualization) that CUBIC
+    # still dilutes already-faint text enough to lose it from detection
+    # (4 regions vs 10 with LINEAR, matching/beating the unrotated
+    # baseline of 9 -- see region_ocr._light_prep for why this also has
+    # to run before speckle-removal/sharpening, not after).
+    h, w = gray.shape[:2]
+    center = (w / 2, h / 2)
+    matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
 
-    if orientation == 180:
-        return cv2.rotate(gray, cv2.ROTATE_180)
+    cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
+    new_w = int(h * sin + w * cos)
+    new_h = int(h * cos + w * sin)
+    matrix[0, 2] += new_w / 2 - center[0]
+    matrix[1, 2] += new_h / 2 - center[1]
 
-    if orientation == 270:
-        return cv2.rotate(gray, cv2.ROTATE_90_COUNTERCLOCKWISE)
-
-    raise ValueError(f"Invalid orientation: {orientation}")
-
-
-def tier1_preprocess(
-    gray: np.ndarray,
-) -> tuple[np.ndarray, ImageQuality]:
-
-    quality = assess_image_quality(gray)
-    corrected = gray.copy()
-
-    # Coarse: 0 / 90 / 180 / 270
-    if quality.orientation != 0:
-        corrected = correct_orientation(
-            corrected,
-            quality.orientation,
-        )
-
-    # Fine: e.g. 5.16 degrees
-    skew_angle = estimate_skew_angle(corrected)
-
-    if abs(skew_angle) > SKEW_FIX_THRESHOLD_DEG:
-        corrected = rotate_image(
-            corrected,
-            skew_angle,
-        )
-
-    if quality.illumination_variation > ILLUMINATION_FIX_THRESHOLD:
-        corrected = normalize_background(corrected)
-
-    # Unconditional, not gated on quality.speckle -- remove_isolated_speckle
-    # only ever touches pixels that are both tiny and isolated (see its own
-    # docstring), so it's cheap (~15ms/page) and safe to always run rather
-    # than needing a fragile "is this page noisy enough" threshold.
-    corrected = remove_isolated_speckle(corrected)
-
-    if quality.sharpness < SHARPEN_THRESHOLD:
-        corrected = mild_sharpen(corrected)
-
-    return corrected, quality
+    return cv2.warpAffine(
+        gray, matrix, (new_w, new_h),
+        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=255,
+    )
 
 
 def normalize_background(gray: np.ndarray) -> np.ndarray:
-    background = cv2.GaussianBlur(
-        gray,
-        (0, 0),
-        sigmaX=30,
-        sigmaY=30,
-    )
-
-    return cv2.divide(
-        gray,
-        background,
-        scale=255,
-    )
+    background = cv2.GaussianBlur(gray, (0, 0), sigmaX=30, sigmaY=30)
+    return cv2.divide(gray, background, scale=255)
 
 
 def mild_sharpen(gray: np.ndarray) -> np.ndarray:
     blurred = cv2.GaussianBlur(gray, (0, 0), 1.0)
-
-    return cv2.addWeighted(
-        gray,
-        1.5,
-        blurred,
-        -0.5,
-        0,
-    )
+    return cv2.addWeighted(gray, 1.5, blurred, -0.5, 0)

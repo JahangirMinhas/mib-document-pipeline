@@ -1,13 +1,15 @@
 """
 get_vocabulary.py
 
-Run from wherever you keep it, pointing at the real training labels:
+Run with cwd=src/ (one level up from this file's own tools/ directory):
 
-    python3 get_vocabulary.py
+    cd src && python tools/get_vocabulary.py
 
-Reads ../../../data/train_labels.csv and outputs:
-  1. vocab.json          -- possible values for each field, incl. inferred revoked sponsor ids
-  2. row_reasons.csv      -- every row's case_id, actual adjudication, and a rule-derived reason
+Reads ../../data/train_labels.csv (relative to cwd=src/, i.e.
+mib-document-pipeline's sibling data/ dir) and writes
+mib_pipeline/stage4_adjudication/vocab.json -- the closed-vocabulary lists
+and revoked-sponsor/embargoed-world data that stage4_adjudication imports
+at runtime.
 """
 
 import csv
@@ -15,11 +17,8 @@ import json
 from collections import Counter, defaultdict
 
 TRUTH_PATH = "../../data/train_labels.csv"
-VOCAB_OUT = "vocab.json"
-REASONS_OUT = "row_reasons.csv"
+VOCAB_OUT = "mib_pipeline/stage4_adjudication/vocab.json"
 
-DISQUALIFYING_FLAGS = {"memory_tampering", "planetary_embargo", "active_warrant", "biohazard_red"}
-REVIEW_ONLY_FLAGS = {"identity_conflict", "sponsor_mismatch", "illegible_biometrics", "rescinded_denial"}
 KNOWN_REVOKED_SPONSORS_FROM_MANUAL = {"SPN-0007", "SPN-0139", "SPN-4040"}
 
 
@@ -47,6 +46,7 @@ def parse_flags(raw):
 def build_vocab(rows):
     first_names, last_names = Counter(), Counter()
     species_codes, home_worlds, purposes, sponsor_ids = Counter(), Counter(), Counter(), Counter()
+    risk_flags, visa_classes, fee_statuses, adjudicator_findings = Counter(), Counter(), Counter(), Counter()
 
     for r in rows:
         first, last = split_name(r.get("applicant_name"))
@@ -62,6 +62,14 @@ def build_vocab(rows):
             purposes[r["declared_purpose"].strip()] += 1
         if r.get("sponsor_id"):
             sponsor_ids[r["sponsor_id"].strip()] += 1
+        if r.get("visa_class"):
+            visa_classes[r["visa_class"].strip()] += 1
+        if r.get("fee_status"):
+            fee_statuses[r["fee_status"].strip()] += 1
+        if r.get("adjudication"):
+            adjudicator_findings[r["adjudication"].strip()] += 1
+        for flag in parse_flags(r.get("risk_flags")):
+            risk_flags[flag] += 1
 
     return {
         "first_names": sorted(first_names),
@@ -70,91 +78,81 @@ def build_vocab(rows):
         "home_worlds": sorted(home_worlds),
         "declared_purposes": sorted(purposes),
         "sponsor_ids": sorted(sponsor_ids),
+        "risk_flags": sorted(risk_flags),
+        "visa_classes": sorted(visa_classes),
+        "fee_statuses": sorted(fee_statuses),
+        "adjudicator_findings": sorted(adjudicator_findings),
     }
 
 
-def infer_embargoed_worlds(rows):
-    worlds = set()
+def infer_embargoed_worlds(rows, frequency_threshold=10, min_embargo_fraction=0.9):
+    """Every home_world picks up the planetary_embargo flag by sheer chance
+    occasionally (~1-5 times out of 75-90 occurrences each, across nearly
+    every world in the data) -- that background rate is not a real signal.
+    Same statistical shape as sponsor revocation: a world flagged *every*
+    time it appears, well above that noise floor, is a deliberately-reused
+    trap, not coincidence. Confirmed in this dataset: two worlds sit at
+    100% (18/18 and 32/32) while every other world sits at <=6.5% -- a
+    threshold anywhere between those two cleanly separates them, so this
+    doesn't hinge on a finely-tuned cutoff."""
+    by_world = defaultdict(list)
     for r in rows:
-        if "planetary_embargo" in parse_flags(r.get("risk_flags")):
-            hw = (r.get("home_world") or "").strip()
-            if hw:
-                worlds.add(hw)
-    return worlds
+        hw = (r.get("home_world") or "").strip()
+        if hw:
+            by_world[hw].append(r)
+
+    candidates = {}
+    for world, world_rows in by_world.items():
+        total = len(world_rows)
+        if total < frequency_threshold:
+            continue
+        embargoed = sum(1 for r in world_rows if "planetary_embargo" in parse_flags(r.get("risk_flags")))
+        embargo_fraction = embargoed / total
+        if embargo_fraction >= min_embargo_fraction:
+            candidates[world] = {
+                "total_occurrences": total,
+                "embargoed_occurrences": embargoed,
+                "embargo_fraction": round(embargo_fraction, 2),
+            }
+    return candidates
 
 
-def has_other_disqualifier(row, embargoed_worlds):
-    flags = set(parse_flags(row.get("risk_flags")))
-    if flags & DISQUALIFYING_FLAGS:
-        return True
-    if len(flags & REVIEW_ONLY_FLAGS) >= 2:
-        return True
-    if (row.get("visa_class") or "").strip() == "TRANSIT-7":
-        return True
-    if (row.get("fee_status") or "").strip() == "unpaid":
-        return True
-    if (row.get("home_world") or "").strip() in embargoed_worlds:
-        return True
-    if (row.get("sponsor_id") or "").strip() in KNOWN_REVOKED_SPONSORS_FROM_MANUAL:
-        # DIP-1 doesn't require sponsor validity at all per the manual
-        # ("An applicant needs a valid SPN-#### sponsor unless they are
-        # applying under DIP-1") -- confirmed by MIB-000159, where a
-        # normally-revoked sponsor (SPN-9090) was APPROVED specifically
-        # because visa_class == DIP-1.
-        if (row.get("visa_class") or "").strip() != "DIP-1":
-            return True
-    return False
-
-
-def analyze_waived_non_dip1(rows):
-    """Manual: 'waived: acceptable only for DIP-1 or a visible hardship
-    waiver.' train_labels.csv has no hardship-waiver column, so this can't
-    be checked directly -- but if 'waived + non-DIP-1' correlates strongly
-    with DENIED anyway, that's evidence hardship waivers are rare/absent in
-    this data and the combination itself is a useful signal."""
-    matching = [r for r in rows
-                if (r.get("fee_status") or "").strip() == "waived"
-                and (r.get("visa_class") or "").strip() != "DIP-1"]
-    outcome_counts = Counter((r.get("adjudication") or "").strip() for r in matching)
-    total = len(matching)
-    print(f"\nRows with fee_status=waived AND visa_class != DIP-1: {total}")
-    if total:
-        print(f"Outcome breakdown: {dict(outcome_counts)}")
-        print(f"Denied fraction: {outcome_counts.get('DENIED', 0) / total:.2f}")
-
-
-def diagnose_sponsor_repetition(rows):
-    counts = Counter((r.get("sponsor_id") or "").strip() for r in rows if r.get("sponsor_id"))
-    repeated = {sid: c for sid, c in counts.items() if c >= 2}
-    print(f"Total distinct sponsor_ids: {len(counts)}")
-    print(f"Sponsor_ids appearing 2+ times: {len(repeated)}")
-    if repeated:
-        print("Repeated sponsor_ids and counts:", repeated)
-    else:
-        print("No sponsor_id repeats at all -- ordinary sponsors are ~1-per-case, "
-              "so a '2+ occurrences' threshold can never find anything. See "
-              "unexplained_denials_single_occurrence below instead.")
-
-
-def unexplained_denials_single_occurrence(rows):
-    """Every DENIED row where no known field-based rule explains it, WITHOUT
-    requiring the sponsor_id to repeat. If sponsor IDs are ~unique per case,
-    this is the only way to surface suspects -- inspect these by hand."""
-    embargoed_worlds = infer_embargoed_worlds(rows)
-    suspects = []
+def infer_sponsor_exempt_embargoed_worlds(rows, frequency_threshold=30, min_denied_fraction=0.9, max_dip1_denied_fraction=0.3):
+    """A second embargo shape distinct from infer_embargoed_worlds: those
+    worlds deny regardless of visa class and are always risk-flagged.
+    Confirmed by direct adjudicator notes ("Embargo home world: Wolf-1061c")
+    that this one isn't in that list at all -- it denies only when a
+    sponsor is required (i.e. non-DIP-1), and the risk_flags field never
+    signals it (~6% flag presence, same background noise every other world
+    has). Wolf-1061c: 51/51 non-DIP-1 cases denied, but only 5/26 DIP-1
+    cases denied (all independently explained by other flags) -- the
+    embargo evaporates exactly where the manual says sponsor requirements
+    do."""
+    by_world = defaultdict(list)
     for r in rows:
-        if (r.get("adjudication") or "").strip() != "DENIED":
+        hw = (r.get("home_world") or "").strip()
+        if hw:
+            by_world[hw].append(r)
+
+    candidates = {}
+    for world, world_rows in by_world.items():
+        non_dip1 = [r for r in world_rows if r.get("visa_class") != "DIP-1"]
+        dip1 = [r for r in world_rows if r.get("visa_class") == "DIP-1"]
+        if len(non_dip1) < frequency_threshold:
             continue
-        if has_other_disqualifier(r, embargoed_worlds):
-            continue
-        suspects.append({
-            "case_id": r.get("case_id"),
-            "sponsor_id": r.get("sponsor_id"),
-            "visa_class": r.get("visa_class"),
-            "fee_status": r.get("fee_status"),
-            "risk_flags": r.get("risk_flags"),
-        })
-    return suspects
+
+        non_dip1_denied_fraction = sum(1 for r in non_dip1 if r.get("adjudication") == "DENIED") / len(non_dip1)
+        dip1_denied_fraction = (
+            sum(1 for r in dip1 if r.get("adjudication") == "DENIED") / len(dip1) if dip1 else 0.0
+        )
+        if non_dip1_denied_fraction >= min_denied_fraction and dip1_denied_fraction <= max_dip1_denied_fraction:
+            candidates[world] = {
+                "non_dip1_occurrences": len(non_dip1),
+                "non_dip1_denied_fraction": round(non_dip1_denied_fraction, 2),
+                "dip1_occurrences": len(dip1),
+                "dip1_denied_fraction": round(dip1_denied_fraction, 2),
+            }
+    return candidates
 
 
 def infer_additional_revoked_sponsors(rows, frequency_threshold=5, min_denied_fraction=0.7):
@@ -194,89 +192,28 @@ def infer_additional_revoked_sponsors(rows, frequency_threshold=5, min_denied_fr
     return candidates
 
 
-def reason_for_row(row, revoked_sponsors):
-    """Best-effort explanation of why this row likely got its adjudication,
-    using only fields present in train_labels.csv."""
-    flags = set(parse_flags(row.get("risk_flags")))
-    sponsor_id = (row.get("sponsor_id") or "").strip()
-    visa_class = (row.get("visa_class") or "").strip()
-    fee_status = (row.get("fee_status") or "").strip()
-
-    disqualifying_hit = flags & DISQUALIFYING_FLAGS
-    if disqualifying_hit:
-        return f"Disqualifying risk flag: {sorted(disqualifying_hit)[0]}."
-
-    if sponsor_id in revoked_sponsors and visa_class != "DIP-1":
-        return f"Sponsor {sponsor_id} is revoked."
-
-    if fee_status == "unpaid":
-        return "Fee status unpaid with no visible waiver."
-
-    if visa_class == "TRANSIT-7":
-        return "Visa class TRANSIT-7: transit only, work authorization denied."
-
-    if not sponsor_id and visa_class != "DIP-1":
-        return "Sponsor ID missing and visa class is not DIP-1."
-
-    if fee_status == "unknown":
-        return "Fee status could not be determined."
-
-    review_hits = sorted(flags & REVIEW_ONLY_FLAGS)
-    if len(review_hits) >= 2:
-        return f"Multiple review-only flags present: {'|'.join(review_hits)}."
-    if len(review_hits) == 1:
-        return f"Review-only flag present: {review_hits[0]}."
-
-    return "clean"
-
-
 def main():
     rows = load_rows(TRUTH_PATH)
     print(f"Loaded {len(rows)} rows from {TRUTH_PATH}")
 
-    diagnose_sponsor_repetition(rows)
-    analyze_waived_non_dip1(rows)
-    suspects = unexplained_denials_single_occurrence(rows)
-    print(f"\nUnexplained DENIED rows (no known rule fires), n={len(suspects)}:")
-    for s in suspects:
-        print(s)
-    print()
-
     vocab = build_vocab(rows)
-    vocab["revoked_sponsors_from_manual"] = sorted(KNOWN_REVOKED_SPONSORS_FROM_MANUAL)
-    inferred = infer_additional_revoked_sponsors(rows)
-    vocab["revoked_sponsors_inferred"] = inferred  # dict: sponsor_id -> {total_occurrences, outcome_breakdown, denied_fraction}
 
-    all_revoked = KNOWN_REVOKED_SPONSORS_FROM_MANUAL | set(inferred.keys())
+    inferred = infer_additional_revoked_sponsors(rows)
+    vocab["revoked_sponsors_from_manual"] = sorted(KNOWN_REVOKED_SPONSORS_FROM_MANUAL)
+    vocab["revoked_sponsors_inferred"] = inferred  # dict: sponsor_id -> {total_occurrences, outcome_breakdown, denied_fraction}
+    # One ready-to-use combined list -- callers that just need "is this a
+    # revoked sponsor" shouldn't have to know it comes from two sources.
+    vocab["revoked_sponsors"] = sorted(KNOWN_REVOKED_SPONSORS_FROM_MANUAL | set(inferred))
+
+    vocab["embargoed_worlds"] = infer_embargoed_worlds(rows)  # dict: home_world -> {total_occurrences, embargoed_occurrences, embargo_fraction}
+    vocab["embargoed_worlds_dip1_exempt"] = infer_sponsor_exempt_embargoed_worlds(rows)  # dict: home_world -> {non_dip1_occurrences, non_dip1_denied_fraction, dip1_occurrences, dip1_denied_fraction}
 
     with open(VOCAB_OUT, "w", encoding="utf-8") as f:
         json.dump(vocab, f, indent=2)
     print(f"Wrote {VOCAB_OUT}")
-
-    unexplained_count = 0
-    with open(REASONS_OUT, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["case_id", "adjudication", "reason", "explained_by_known_rule"])
-        for r in rows:
-            reason = reason_for_row(r, all_revoked)
-            actual = (r.get("adjudication") or "").strip()
-            # "clean" only correctly explains an APPROVED row. If actual is
-            # DENIED or NEEDS_REVIEW but no field-based rule fired, that's
-            # NOT evidence the row is clean -- it means the cause isn't
-            # visible in this CSV at all (most likely a visible adjudicator
-            # stamp/note on the PDF page, which this script can't see).
-            # Don't mistake "clean" for an explanation in that case.
-            explained = not (reason == "clean" and actual != "APPROVED")
-            if not explained:
-                unexplained_count += 1
-                reason = (
-                    "UNEXPLAINED by known field rules -- adjudication is "
-                    f"{actual} but no rule fired. Check this case's PDF "
-                    "for a visible adjudicator stamp/note, or an inferred "
-                    "rule not yet modeled."
-                )
-            writer.writerow([r.get("case_id"), actual, reason, explained])
-    print(f"Wrote {REASONS_OUT} ({unexplained_count} unexplained rows out of {len(rows)})")
+    print(f"  revoked sponsors: {len(vocab['revoked_sponsors'])} total "
+          f"({len(vocab['revoked_sponsors_from_manual'])} from manual, {len(inferred)} inferred)")
+    print(f"  embargoed worlds: {sorted(vocab['embargoed_worlds'])}")
 
 
 if __name__ == "__main__":

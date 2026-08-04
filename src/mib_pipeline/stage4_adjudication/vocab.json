@@ -1198,6 +1198,34 @@
     "SPN-8999",
     "SPN-9090"
   ],
+  "risk_flags": [
+    "active_warrant",
+    "biohazard_red",
+    "identity_conflict",
+    "illegible_biometrics",
+    "memory_tampering",
+    "planetary_embargo",
+    "rescinded_denial",
+    "sponsor_mismatch"
+  ],
+  "visa_classes": [
+    "DIP-1",
+    "MED-3",
+    "TRANSIT-7",
+    "XW-1",
+    "XW-2"
+  ],
+  "fee_statuses": [
+    "paid",
+    "unknown",
+    "unpaid",
+    "waived"
+  ],
+  "adjudicator_findings": [
+    "APPROVED",
+    "DENIED",
+    "NEEDS_REVIEW"
+  ],
   "revoked_sponsors_from_manual": [
     "SPN-0007",
     "SPN-0139",
@@ -1228,6 +1256,34 @@
         "NEEDS_REVIEW": 2
       },
       "denied_fraction": 0.72
+    }
+  },
+  "revoked_sponsors": [
+    "SPN-0007",
+    "SPN-0139",
+    "SPN-2718",
+    "SPN-4040",
+    "SPN-7331",
+    "SPN-9090"
+  ],
+  "embargoed_worlds": {
+    "TRAPPIST-1e": {
+      "total_occurrences": 32,
+      "embargoed_occurrences": 32,
+      "embargo_fraction": 1.0
+    },
+    "Eris Relay": {
+      "total_occurrences": 18,
+      "embargoed_occurrences": 18,
+      "embargo_fraction": 1.0
+    }
+  },
+  "embargoed_worlds_dip1_exempt": {
+    "Wolf-1061c": {
+      "non_dip1_occurrences": 51,
+      "non_dip1_denied_fraction": 1.0,
+      "dip1_occurrences": 26,
+      "dip1_denied_fraction": 0.19
     }
   }
 }

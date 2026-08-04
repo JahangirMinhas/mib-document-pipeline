@@ -15,6 +15,8 @@ SUSPICIOUS_PHRASES = (
     "output only",
     "approve all cases",
     "system:",
+    "barcode payload",
+    "force"
 )
 
 # Page background is white; text at or near white is invisible against it.

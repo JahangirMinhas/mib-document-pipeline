@@ -101,17 +101,6 @@ class OCRTextItem:
 
 
 @dataclass(frozen=True)
-class ImageQuality:
-    brightness: float
-    illumination_variation: float
-    sharpness: float
-    speckle: float
-    skew_angle: float
-    orientation: int
-
-
-
-@dataclass(frozen=True)
 class RegionQuality:
     faint: bool
     blurry: bool
